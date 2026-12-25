@@ -1,5 +1,6 @@
 # ── RAHASIA — jangan pernah di-push ──
 panel.json
+sessions/
 *.session
 *.session-journal
 instances/

@@ -14,7 +14,7 @@ Penggunaan:
 """
 
 import argparse
-import asyncio
+import asyncio 
 import json
 import os
 import random
@@ -25,10 +25,13 @@ from datetime import datetime
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
+from telethon.helpers import add_surrogate
 from telethon.tl.functions.messages import GetHistoryRequest
+from telethon.tl.types import MessageEntityBold
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INSTANCES_DIR = os.path.join(BASE_DIR, 'instances')
+SESSION_DIR = os.path.join(BASE_DIR, 'sessions')
 
 
 def log(level, pesan):
@@ -47,10 +50,22 @@ def parse_telegram_link(link):
 
 
 def get_bold(text):
-    special = ['_', '*', '[', ']', '(', ')', '~', '`', '>', '#', '-', '=', '|', '{', '}']
-    for char in special:
-        text = text.replace(char, '\\' + char)
-    return f'**{text}**'
+    """Bungkus seluruh teks menjadi tebal.
+
+    Mengembalikan tuple ``(teks, entities)``.
+
+    Versi lama memakai ``parse_mode='md'`` dan meng-escape 15 karakter
+    khusus. Parser markdown Telethon TIDAK menghapus backslash escape
+    (lihat telethon/extensions/markdown.py — tidak ada penanganan ``\\``),
+    sehingga ``(All Sosmed)`` terkirim sebagai ``\\(All Sosmed\\)``.
+    Karena itu entity dibangun langsung, tanpa parser.
+
+    Offset entity memakai panjang UTF-16 (via add_surrogate) agar tepat
+    untuk teks yang mengandung emoji.
+    """
+    if not text:
+        return text, []
+    return text, [MessageEntityBold(offset=0, length=len(add_surrogate(text)))]
 
 
 def path_instance(nama):
@@ -155,21 +170,32 @@ async def resolve_groups(client, ids):
 
 
 async def _kirim(client, group, pesan):
+    # parse_mode=None -> teks dilewat apa adanya, TANPA parser markdown.
+    # Formatting dikirim lewat formatting_entities (entity asli dari
+    # Saved Messages), sehingga blockquote/bold/italic/link tetap terbentuk.
+    teks = pesan['text']
+    entities = pesan.get('entities')
     if pesan['media']:
         try:
             await client.send_file(
                 group.entity, pesan['media'],
-                caption=get_bold(pesan['text']), parse_mode='md'
+                caption=teks, formatting_entities=entities, parse_mode=None
             )
             log('OK', f'Teririm (media) ke {group.name}')
         except FloodWaitError:
             raise
         except Exception as e_media:
             log('WARN', f'Gagal media ke {group.name} ({e_media}) -> fallback teks')
-            await client.send_message(group.entity, get_bold(pesan['text']), parse_mode='md')
+            await client.send_message(
+                group.entity, teks,
+                formatting_entities=entities, parse_mode=None
+            )
             log('OK', f'Teririm (teks) ke {group.name}')
     else:
-        await client.send_message(group.entity, get_bold(pesan['text']), parse_mode='md')
+        await client.send_message(
+            group.entity, teks,
+            formatting_entities=entities, parse_mode=None
+        )
         log('OK', f'Teririm (teks) ke {group.name}')
 
 
@@ -229,7 +255,12 @@ async def _forward(client, group, source_peer, message_id):
             try:
                 msg = await client.get_messages(source_peer, ids=message_id)
                 if msg.text:
-                    await client.send_message(group.entity, get_bold(msg.text), parse_mode='md')
+                    # Pakai entity asli pesan sumber (bold/quote/link dst)
+                    # supaya formattingnya sama dengan forward.
+                    await client.send_message(
+                        group.entity, msg.text,
+                        formatting_entities=msg.entities, parse_mode=None
+                    )
                     log('OK', f'Forward gagal, teks terkirim ke {group.name}')
                     return True
                 log('ERROR', f'Forward gagal & pesan asli tanpa teks: {group.name}')
@@ -267,6 +298,7 @@ async def siapkan_pesan(client, cfg):
 
     teks = ''
     media = None
+    entities = None
     if cfg.get('pesan_dari_saved'):
         saved = await client(GetHistoryRequest(
             peer='me', limit=1, offset_date=None, offset_id=0,
@@ -276,19 +308,26 @@ async def siapkan_pesan(client, cfg):
             m = saved.messages[0]
             teks = m.message or ''
             media = m.media
+            # Entity ASLI dari Saved Messages (bold, italic, blockquote,
+            # link, spoiler, ...) ikut dikirim agar formatting terbentuk.
+            entities = m.entities
             log('INFO', 'Pesan diambil dari Saved Messages (pesan terakhir).')
         else:
             log('WARN', 'Saved Messages kosong -> pakai teks dari config.')
     if not teks:
         teks = cfg.get('pesan', '')
+        # Teks manual dari config polos — tidak ada entity, jadi jangan
+        # pakai entity sisa dari Saved Messages (offset-nya tidak cocok).
+        entities = None
     if not cfg.get('pesan_dari_saved') and cfg.get('media'):
         media = cfg['media']
     footer = cfg.get('footer', '')
     if footer:
+        # Ditambahkan di BELAKANG teks -> offset entity lama tetap valid.
         teks += f'\n\n{footer}'
     if not teks and not media:
         raise ValueError('Pesan kosong. Isi "pesan", kirim pesan ke Saved Messages, atau pakai mode forward.')
-    return {'text': teks, 'media': media}, None
+    return {'text': teks, 'media': media, 'entities': entities}, None
 
 
 def hitung_delay(cfg):
@@ -354,8 +393,9 @@ async def main():
 
     nama_session = cfg.get('session', args.instance)
     if not os.path.isabs(nama_session):
-        nama_session = os.path.join(BASE_DIR, nama_session)
+        nama_session = os.path.join(SESSION_DIR, nama_session)
     file_session = nama_session + '.session'
+    os.makedirs(SESSION_DIR, exist_ok=True)
 
     if not args.login and not os.path.exists(file_session):
         log('ERROR', f'Session belum ada: {file_session}')
@@ -370,7 +410,7 @@ async def main():
             f'python3 bot.py --instance {args.instance} --login')
         sys.exit(1)
     log('INFO', f'Instance "{args.instance}" terhubung ke Telegram.')
-
+ 
     if args.login:
         log('INFO', f'Login selesai. Session baru tersimpan: {file_session}')
         log('INFO', f'Selanjutnya pilih grup: python3 bot.py --instance {args.instance} --pilih-grup')
