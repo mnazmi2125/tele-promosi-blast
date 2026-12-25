@@ -1,7 +1,7 @@
 module.exports = {
   apps: [
     {
-      name: 'panel',
+      name: 'broadcast-tele',
       script: 'panel.py',
       interpreter: 'python3',
       cwd: '/root/tele-promosi-blast',
